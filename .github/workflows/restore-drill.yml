@@ -1,0 +1,95 @@
+name: Inert Pages provider restore proof
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: inert-pages-provider-restore
+  cancel-in-progress: false
+jobs:
+  restore-drill:
+    if: github.repository == 'evercrafting/evercraft-pages-recovery-drill' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: github-pages
+      url: ${{ steps.restore.outputs.page_url }}
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    env:
+      EXPECTED_SITE: https://evercrafting.github.io/evercraft-pages-recovery-drill/
+    steps:
+      - id: pages
+        uses: actions/configure-pages@v5
+      - name: Prepare two inert static artifacts
+        env:
+          BASE_PATH: ${{ steps.pages.outputs.base_path }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == evercrafting/evercraft-pages-recovery-drill && "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$BASE_PATH" == /evercraft-pages-recovery-drill ]]
+          for variant in healthy fault; do
+            mkdir -p "$RUNNER_TEMP/$variant"
+            printf '%s\n' '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="robots" content="noindex,nofollow"><title>Inert static test</title><h1>Static provider test only</h1><p>No application, accounts, or user data.</p></html>' > "$RUNNER_TEMP/$variant/index.html"
+            printf 'inert-artifact=%s; run=%s; attempt=%s\n' "$variant" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$RUNNER_TEMP/$variant/marker.txt"
+            (cd "$RUNNER_TEMP/$variant"; sha256sum index.html marker.txt) > "$RUNNER_TEMP/$variant.sha256"
+          done
+          cat > "$RUNNER_TEMP/verify.sh" <<'SH'
+          set -euo pipefail
+          variant="$1"; phase="$2"; url="$3"
+          [[ "$url" == "$EXPECTED_SITE" || "$url/" == "$EXPECTED_SITE" ]]
+          out="$RUNNER_TEMP/readback-$phase"; mkdir -p "$out"
+          for attempt in $(seq 1 30); do
+            valid=true
+            for file in index.html marker.txt; do
+              code=$(curl --silent --show-error --proto '=https' --max-time 10 -H 'Cache-Control: no-cache' -o "$out/$file" -w '%{http_code}' "$EXPECTED_SITE$file?run=$GITHUB_RUN_ID&phase=$phase&attempt=$attempt") || code=000
+              [[ "$code" == 200 ]] || valid=false
+            done
+            if [[ "$valid" == true ]] && (cd "$out"; sha256sum -c "$RUNNER_TEMP/$variant.sha256"); then
+              echo "PASS $phase: exact $variant artifact bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 3
+          done
+          echo '::error::Exact provider bytes not verified'; exit 1
+          SH
+      - name: Upload healthy artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          name: healthy-pages
+          path: ${{ runner.temp }}/healthy
+      - name: Upload fault artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          name: fault-pages
+          path: ${{ runner.temp }}/fault
+      - name: Deploy healthy artifact
+        id: baseline
+        uses: actions/deploy-pages@v4
+        with:
+          artifact_name: healthy-pages
+      - name: Verify healthy provider bytes
+        env:
+          SITE: ${{ steps.baseline.outputs.page_url }}
+        run: bash "$RUNNER_TEMP/verify.sh" healthy baseline "$SITE"
+      - name: Deploy inert fault marker
+        id: fault
+        uses: actions/deploy-pages@v4
+        with:
+          artifact_name: fault-pages
+      - name: Verify fault marker was actually deployed
+        env:
+          SITE: ${{ steps.fault.outputs.page_url }}
+        run: bash "$RUNNER_TEMP/verify.sh" fault fault "$SITE"
+      - name: Restore the very same healthy artifact without rebuilding
+        if: always() && steps.baseline.outcome == 'success'
+        id: restore
+        uses: actions/deploy-pages@v4
+        with:
+          artifact_name: healthy-pages
+      - name: Verify exact restored provider bytes
+        if: always() && steps.restore.outcome == 'success'
+        env:
+          SITE: ${{ steps.restore.outputs.page_url }}
+        run: bash "$RUNNER_TEMP/verify.sh" healthy restored "$SITE"
